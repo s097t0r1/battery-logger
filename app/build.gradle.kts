@@ -14,8 +14,8 @@ android {
         // targetSdk фиксирован для ВСЕХ устройств эксперимента: от него зависят правила
         // FGS, точных будильников и значения-заглушки BatteryManager. Записывается в паспорт.
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0-exp"
+        versionCode = 2
+        versionName = "1.1-exp"
     }
 
     buildTypes {
@@ -37,3 +37,17 @@ android {
 // Зависимостей нет намеренно: только платформенный API, никаких библиотек, которые
 // могут сами планировать работу (WorkManager и т.п.) или тянуть фоновые инициализаторы.
 dependencies {}
+
+// Проверяем чистую логику на JVM без тестового фреймворка и дополнительных зависимостей.
+val checkSessionTiming = tasks.register<JavaExec>("checkSessionTiming") {
+    val unitTest = tasks.named<Test>("testDebugUnitTest").get()
+    dependsOn("compileDebugUnitTestKotlin")
+    classpath = unitTest.testClassesDirs + unitTest.classpath
+    mainClass.set("com.example.batterylogger.session.SessionChecks")
+}
+
+tasks.withType<Test>().configureEach {
+    include("**/*.class")
+    exclude("**/SessionChecks*")
+    if (name == "testDebugUnitTest") dependsOn(checkSessionTiming)
+}

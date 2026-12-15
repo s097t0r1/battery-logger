@@ -9,66 +9,64 @@ import android.os.SystemClock
 import com.example.batterylogger.io.EventLog
 import com.example.batterylogger.session.Session
 
-/**
- * Механизм B. Каждый тик ставит ОДИН будильник на следующий слот сетки.
- *
- * Ограничения платформы (это данные, не баг):
- * - В Doze будильники *AndAllowWhileIdle срабатывают не чаще ~1 раза в 9 минут на приложение.
- * - На Android 14+ SCHEDULE_EXACT_ALARM по умолчанию не выдан (targetSdk >= 33);
- *   UI не даёт стартовать B без него.
- * - Если разрешение отозвали посреди сессии, переходим на setAndAllowWhileIdle
- *   (неточный) и фиксируем это: событие в events.csv + scheduled_via в каждой строке.
- *   Если для методики нужно «падать», а не деградировать, — замените catch на остановку сессии.
- */
 object AlarmScheduler {
+    enum class Kind(val requestCode: Int) { TICK(1), ANCHOR_1H(2), ANCHOR_END(3) }
     const val EXTRA_SLOT = "slot"
     const val EXTRA_VIA = "via"
-    private const val REQUEST_CODE = 1
+    const val EXTRA_KIND = "kind"
+    const val EXTRA_SESSION = "session_id"
+    private var lastTickVia: String? = null
 
-    /** Последний способ планирования в этом процессе — чтобы писать событие только при смене. */
-    @Volatile private var lastVia: String? = null
+    fun canSchedule(ctx: Context): Boolean = Build.VERSION.SDK_INT < 31 ||
+        ctx.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
+
+    fun scheduleAnchors(ctx: Context, s: Session) {
+        schedule(ctx, s, Kind.ANCHOR_1H, s.anchor1Elapsed)
+        schedule(ctx, s, Kind.ANCHOR_END, s.endElapsed)
+    }
 
     fun scheduleNext(ctx: Context, s: Session) {
-        val app = ctx.applicationContext
-        val am = app.getSystemService(AlarmManager::class.java)
-        val now = SystemClock.elapsedRealtime()
-        val slot = s.firstSlotAfter(now)
-        val at = s.planned(slot)
+        val slot = s.firstSlotAfter(SystemClock.elapsedRealtime())
+        schedule(ctx, s, Kind.TICK, s.planned(slot), slot)
+    }
+
+    private fun schedule(ctx: Context, s: Session, kind: Kind, at: Long, slot: Long = -1) {
+        val am = ctx.getSystemService(AlarmManager::class.java)
+        fun pending(via: String) = PendingIntent.getBroadcast(
+            ctx, kind.requestCode, Intent(ctx, AlarmReceiver::class.java)
+                .putExtra(EXTRA_SESSION, s.id).putExtra(EXTRA_KIND, kind.name)
+                .putExtra(EXTRA_SLOT, slot).putExtra(EXTRA_VIA, via),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
 
         var via = "exact_allow_idle"
         try {
-            if (Build.VERSION.SDK_INT >= 31 && !am.canScheduleExactAlarms()) {
-                throw SecurityException("canScheduleExactAlarms=false")
-            }
-            am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pending(app, slot, via))
+            if (!canSchedule(ctx)) throw SecurityException("canScheduleExactAlarms=false")
+            am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pending(via))
         } catch (e: SecurityException) {
             via = "inexact_allow_idle"
-            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pending(app, slot, via))
-            if (lastVia != via) EventLog.write(s, "EXACT_ALARM_UNAVAILABLE", e.message ?: "")
+            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pending(via))
+            if (kind != Kind.TICK || lastTickVia != via) {
+                EventLog.write(s, "EXACT_ALARM_UNAVAILABLE", "${kind.name}: ${e.message}")
+            }
         }
-        if (lastVia != null && lastVia != via && via == "exact_allow_idle") {
-            EventLog.write(s, "EXACT_ALARM_RESTORED")
+        if (kind == Kind.TICK) {
+            if (lastTickVia == "inexact_allow_idle" && via == "exact_allow_idle") {
+                EventLog.write(s, "EXACT_ALARM_RESTORED")
+            }
+            lastTickVia = via
         }
-        lastVia = via
     }
 
     fun cancel(ctx: Context) {
-        val app = ctx.applicationContext
-        val pi = PendingIntent.getBroadcast(
-            app, REQUEST_CODE, Intent(app, AlarmReceiver::class.java),
-            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
-        ) ?: return
-        app.getSystemService(AlarmManager::class.java).cancel(pi)
-        pi.cancel()
-        lastVia = null
+        for (kind in Kind.entries) {
+            val pi = PendingIntent.getBroadcast(
+                ctx, kind.requestCode, Intent(ctx, AlarmReceiver::class.java),
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+            ) ?: continue
+            ctx.getSystemService(AlarmManager::class.java).cancel(pi)
+            pi.cancel()
+        }
+        lastTickVia = null
     }
-
-    private fun pending(ctx: Context, slot: Long, via: String): PendingIntent =
-        PendingIntent.getBroadcast(
-            ctx, REQUEST_CODE,
-            Intent(ctx, AlarmReceiver::class.java)
-                .putExtra(EXTRA_SLOT, slot)
-                .putExtra(EXTRA_VIA, via),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
 }

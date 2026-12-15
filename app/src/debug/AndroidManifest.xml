@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- adb shell имеет DUMP. Обычные приложения не могут запускать проверку. -->
+        <activity android:name=".ui.QuickRunActivity"
+            android:permission="android.permission.DUMP"
+            android:exported="true"
+            android:excludeFromRecents="true" />
+    </application>
+</manifest>

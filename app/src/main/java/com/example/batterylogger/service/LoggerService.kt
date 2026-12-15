@@ -18,6 +18,8 @@ import com.example.batterylogger.io.StorageDirs
 import com.example.batterylogger.probe.Sampler
 import com.example.batterylogger.schedule.AlarmScheduler
 import com.example.batterylogger.schedule.HandlerScheduler
+import com.example.batterylogger.schedule.TickJobService
+import com.example.batterylogger.session.MINUTE_MS
 import com.example.batterylogger.session.Mechanism
 import com.example.batterylogger.session.Session
 import com.example.batterylogger.session.SessionStore
@@ -30,8 +32,8 @@ import java.util.Locale
 /**
  * Foreground service типа connectedDevice.
  *
- * FGS держится в ОБОИХ механизмах — так у процесса одинаковый приоритет
- * (не попадает в cached/freezer), и между A и B различается только таймер.
+ * FGS держится во всех конфигурациях — так у процесса одинаковый приоритет
+ * (не попадает в cached/freezer), и между конфигурациями различается только таймер.
  *
  * START_NOT_STICKY: если система убьёт процесс, мы НЕ просим её перезапустить сервис —
  * гибель должна остаться видимой в данных (process_exits.csv, разрыв в samples.csv).
@@ -41,16 +43,32 @@ class LoggerService : Service() {
 
     companion object {
         const val ACTION_START = "com.example.batterylogger.START"
-        const val ACTION_STOP = "com.example.batterylogger.STOP"
         const val EXTRA_MECHANISM = "mechanism"
-        const val INTERVAL_MS = 60_000L
+        const val EXTRA_INTERVAL_MS = "interval_ms"
+        const val EXTRA_ANCHOR_OVERRIDE = "anchor_override"
 
         const val CHANNEL_ID = "logger"
         private const val NOTIF_ID = 1
 
         /** Жив ли экземпляр сервиса в текущем процессе (пишется в каждую строку). */
-        @Volatile var alive = false
-            private set
+        @Volatile private var instance: LoggerService? = null
+        val alive: Boolean get() = instance != null
+
+        // Вызывается на главном потоке из Activity или AlarmReceiver даже в новом процессе.
+        fun finishSession(ctx: Context, s: Session, automatic: Boolean) {
+            val service = instance
+            service?.stopHandler()
+            if (automatic) {
+                Sampler.writeSample(ctx, s, -1, s.endElapsed, "anchor_end")
+            } else {
+                Sampler.writeSample(ctx, s, -1, -1, "stop")
+            }
+            AlarmScheduler.cancel(ctx)
+            TickJobService.cancel(ctx)
+            if (automatic) EventLog.write(s, "AUTO_STOP") else EventLog.write(s, "SESSION_STOP", "user")
+            SessionStore.clear(ctx)
+            service?.closeForeground()
+        }
 
         fun createChannel(ctx: Context) {
             val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -69,7 +87,7 @@ class LoggerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        alive = true
+        instance = this
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -80,9 +98,9 @@ class LoggerService : Service() {
                 // startForeground — первым делом, до любой работы (требование startForegroundService).
                 goForeground()
                 val m = Mechanism.valueOf(intent.getStringExtra(EXTRA_MECHANISM) ?: Mechanism.HANDLER.name)
-                startSession(m)
+                val interval = m.interval(intent.getLongExtra(EXTRA_INTERVAL_MS, MINUTE_MS))
+                startSession(m, interval, intent.getBooleanExtra(EXTRA_ANCHOR_OVERRIDE, false))
             }
-            ACTION_STOP -> stopSession()
             else -> stopSelf() // неожиданный запуск без действия
         }
         return START_NOT_STICKY
@@ -103,26 +121,43 @@ class LoggerService : Service() {
         startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
     }
 
-    private fun startSession(m: Mechanism) {
+    private fun startSession(m: Mechanism, interval: Long, anchorOverride: Boolean) {
         if (session != null) return // уже идёт в этом процессе
+
+        if (!AlarmScheduler.canSchedule(this)) {
+            closeForeground()
+            return
+        }
+        stopRequested = false
 
         // Сессия могла «осиротеть»: процесс убит, а prefs и будильник остались.
         SessionStore.load(this)?.let { old ->
             AlarmScheduler.cancel(this)
+            TickJobService.cancel(this)
             EventLog.write(old, "SESSION_SUPERSEDED", "new session started")
         }
 
         val now = SystemClock.elapsedRealtime()
-        val id = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + "_" + m.name.lowercase()
+        val id = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) + "_" + m.name.lowercase()
         val dir = File(StorageDirs.root(this), "sessions/$id").apply { mkdirs() }
-        val s = Session(id, dir, now, INTERVAL_MS, m, SessionStore.currentBootCount(this))
+        val s = Session(id, dir, now, interval, m, SessionStore.currentBootCount(this), anchorOverride)
         session = s
         SessionStore.save(this, s)
 
         DevicePassport.write(this, s)
         EventLog.write(s, "SESSION_START", m.name)
 
+        Sampler.writeSample(this, s, 0, s.t0Elapsed, "start")
+        AlarmScheduler.scheduleAnchors(this, s)
         when (m) {
+            Mechanism.BASE -> Unit
+            Mechanism.ALARM -> AlarmScheduler.scheduleNext(this, s)
+            Mechanism.JOB -> if (!TickJobService.schedule(this, s)) {
+                EventLog.write(s, "JOB_SCHEDULE_FAILED")
+                AlarmScheduler.cancel(this)
+                SessionStore.clear(this)
+                closeForeground()
+            }
             Mechanism.HANDLER -> {
                 val t = HandlerThread("logger").apply { start() }
                 thread = t
@@ -130,23 +165,18 @@ class LoggerService : Service() {
                     Sampler.writeSample(this, s, slot, planned, via)
                 }.also { it.start() }
             }
-            Mechanism.ALARM -> {
-                Sampler.writeSample(this, s, 0, s.t0Elapsed, "start")
-                AlarmScheduler.scheduleNext(this, s)
-            }
         }
     }
 
-    private fun stopSession() {
-        stopRequested = true
-        // Сессию берём и из памяти, и из prefs: стоп мог прийти в новый процесс,
-        // где сервиса не было, а будильники B ещё стоят.
-        val s = session ?: SessionStore.load(this)
+    private fun stopHandler() {
         handlerScheduler?.stop()
         thread?.quitSafely()
-        AlarmScheduler.cancel(this)
-        s?.let { EventLog.write(it, "SESSION_STOP", "user") }
-        SessionStore.clear(this)
+        handlerScheduler = null
+        thread = null
+    }
+
+    private fun closeForeground() {
+        stopRequested = true
         session = null
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -156,11 +186,10 @@ class LoggerService : Service() {
         // Уничтожение без запроса пользователя (например, кнопка Stop в Task Manager).
         // Убийство процесса сюда НЕ попадает — оно видно в process_exits.csv.
         if (!stopRequested) {
+            stopHandler()
             session?.let { EventLog.write(it, "FGS_DESTROYED_UNEXPECTEDLY") }
-            handlerScheduler?.stop()
-            thread?.quitSafely()
         }
-        alive = false
+        if (instance === this) instance = null
         super.onDestroy()
     }
 }

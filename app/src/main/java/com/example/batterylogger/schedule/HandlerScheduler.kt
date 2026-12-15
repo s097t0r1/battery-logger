@@ -18,21 +18,27 @@ class HandlerScheduler(
     private val onTick: (slot: Long, planned: Long, via: String) -> Unit
 ) {
     private var nextSlot = 0L
+    private var running = false
 
     private val tick = object : Runnable {
-        override fun run() {
+        override fun run(): Unit = synchronized(this@HandlerScheduler) {
+            if (!running) return@synchronized
             val slot = nextSlot
-            onTick(slot, session.planned(slot), if (slot == 0L) "start" else "handler")
+            onTick(slot, session.planned(slot), "handler")
             scheduleNext()
         }
     }
 
+    @Synchronized
     fun start() {
-        nextSlot = 0
-        handler.post(tick) // слот 0 — сразу при старте
+        running = true
+        scheduleNext()
     }
 
+    // Дожидаемся записи уже начатого тика, затем снимаем следующий.
+    @Synchronized
     fun stop() {
+        running = false
         handler.removeCallbacks(tick)
     }
 

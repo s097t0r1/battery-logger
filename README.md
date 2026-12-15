@@ -1,7 +1,7 @@
 # 🔋 Battery Logger
 
-[![Build](https://github.com/OWNER/REPO/actions/workflows/build.yml/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/build.yml)
-[![Release](https://img.shields.io/github/v/release/OWNER/REPO?label=release)](https://github.com/OWNER/REPO/releases/latest)
+[![Build](https://github.com/s097t0r1/battery-logger/actions/workflows/build.yml/badge.svg)](https://github.com/s097t0r1/battery-logger/actions/workflows/build.yml)
+[![Release](https://img.shields.io/github/v/release/s097t0r1/battery-logger?label=release)](https://github.com/s097t0r1/battery-logger/releases/latest)
 ![Android](https://img.shields.io/badge/Android-10%2B%20(API%2029)-3DDC84?logo=android&logoColor=white)
 ![targetSdk](https://img.shields.io/badge/targetSdk-35-blue)
 ![No INTERNET](https://img.shields.io/badge/INTERNET-not%20requested-success)
@@ -45,7 +45,7 @@
 
 ```bash
 # требуется GitHub CLI: https://cli.github.com
-gh attestation verify battery-logger-v1.0-debug.apk --repo OWNER/REPO
+gh attestation verify battery-logger-v1.1-debug.apk --repo s097t0r1/battery-logger
 ```
 
 Успешная проверка означает: этот файл собран workflow `release.yml` из конкретного
@@ -54,20 +54,20 @@ gh attestation verify battery-logger-v1.0-debug.apk --repo OWNER/REPO
 Проверить, что в APK нет сетевых разрешений, можно и самостоятельно:
 
 ```bash
-aapt2 dump permissions battery-logger-v1.0-debug.apk
+aapt2 dump permissions battery-logger-v1.1-debug.apk
 ```
 
 ---
 
 ## 📲 Установка
 
-1. Скачайте APK со страницы [Releases](https://github.com/OWNER/REPO/releases/latest).
+1. Скачайте APK со страницы [Releases](https://github.com/s097t0r1/battery-logger/releases/latest).
 2. Установите (разрешите установку из неизвестных источников) или через `adb`:
    ```bash
-   adb install battery-logger-v1.0-debug.apk
+   adb install battery-logger-v1.1-debug.apk
    ```
 3. Откройте приложение и разрешите уведомления.
-4. Для режима B включите «точные будильники» кнопкой в приложении.
+4. На Android 12+ откройте настройки точных будильников кнопкой в приложении и разрешите их для всех конфигураций.
 
 > ℹ️ Релизы — это debug-сборки: их достаточно для эксперимента, а режим debuggable даёт
 > запасной путь к файлам через `run-as`. Каждый релиз подписан своим ключом, поэтому
@@ -78,18 +78,64 @@ aapt2 dump permissions battery-logger-v1.0-debug.apk
 
 ## 🧪 Протокол прогона
 
-1. Установить, открыть, выдать уведомления. Для режима B включить точные будильники.
-2. Сохранить свойства системы (версия One UI / HyperOS и пр.):
-   ```bash
-   adb shell getprop > props_<device>.txt
-   ```
-3. Записать в протокол настройки энергосбережения производителя («спящие приложения»
-   Samsung, ограничения Xiaomi и т. п.). **Оставить по умолчанию, ничего не менять.**
-4. Нажать «Старт» → **отключить USB** (зарядка и adb мешают Doze) → выключить экран →
-   не трогать N часов.
-5. Подключить телефон, нажать «Стоп», забрать файлы.
-6. Режимы A и B запускать **отдельными прогонами**, иначе будильники B будят и A.
-7. Калибровка знака тока: короткий прогон на зарядке и без неё.
+Каждую конфигурацию запускают отдельной восьмичасовой сессией. Во всех шести работает один и тот же foreground service типа `connectedDevice`. В статусе экрана указан код активной конфигурации.
+
+| Код кампании | Источник периодических строк | Интервал |
+|---|---|---|
+| BASE | Только старт и два якоря | — |
+| A-1 | Handler на отдельном потоке | 1 мин |
+| B-1, B-5, B-15 | AlarmManager, точный будильник с доставкой в Doze | 1, 5, 15 мин |
+| J-15 | JobScheduler без дополнительных условий, задача до перезагрузки | 15 мин |
+
+В UI для A и B можно выбрать любой из трёх интервалов. Для J период фиксирован, для BASE периодические тики отключены. A и B используют сетку `t0 + n × interval` по `elapsedRealtime` и пропускают уже прошедшие слоты. Для J система выбирает момент выполнения внутри периода и может отложить работу. Минимальный период в AOSP составляет 15 минут, на устройстве его возвращает `JobInfo.getMinPeriodMillis()`. [JobInfo.Builder](https://developer.android.com/reference/android/app/job/JobInfo.Builder#setPeriodic(long)) · [JobInfo](https://developer.android.com/reference/android/app/job/JobInfo#getMinPeriodMillis()) · [AOSP](https://android.googlesource.com/platform/frameworks/base/+/346fd1aeb8326a1e494ae65d0ed7b67029dbce21/apex/jobscheduler/framework/java/android/app/job/JobInfo.java)
+
+1. Установите приложение, откройте его, разрешите уведомления и точные будильники. Один раз откалибруйте знак тока короткими замерами на зарядке и без неё.
+2. Для каждого телефона сохраните свойства командой `adb shell getprop > props_DEVICE.txt`. Запишите модель, версию прошивки и настройки энергосбережения OEM. Оставьте заводские настройки энергосбережения.
+3. Выберите механизм и интервал, нажмите «Старт», проверьте код в статусе. Отключите USB, погасите экран и оставьте телефон до автостопа.
+4. Якоря запланированы на `t0 + 1 ч` и `t0 + 8 ч`. Второй якорь завершает сессию при доставке. В Doze система ограничивает частоту будильников одного приложения, включая якоря и тики B. Фактическое время доставки смотрите в CSV. [Doze и App Standby](https://developer.android.com/training/monitoring-device-state/doze-standby)
+5. После автостопа заберите логи. Для анализа проверьте обе якорные строки и событие `AUTO_STOP`. При разряде расход в µAh равен счётчику в `anchor_1h` минус счётчик в `anchor_end`. Деление на фактическую разницу `actual_elapsed_ms` в часах даёт средний ток разряда в µA. Пропущенный якорь или неподдерживаемый счётчик исключают расчёт.
+6. Исключите из кампании ускоренные сессии, ручные остановки и прогоны с `EXACT_ALARM_UNAVAILABLE`. При отказе во время постановки логгер ставит неточный будильник и записывает событие. При отзыве уже выданного разрешения Android останавливает приложение и отменяет будущие точные будильники, поэтому финальный якорь может отсутствовать. [Точные будильники](https://developer.android.com/develop/background-work/services/alarms)
+
+Автостоп выполняет приёмник в своём процессе. Он завершает запись, снимает будильники и задачу J, очищает активную сессию и останавливает сервис, если экземпляр жив. После гибели процесса приёмник может выполнить это по сохранённой сессии с `fgs_alive=false`. [Ограничения фонового запуска служб](https://developer.android.com/about/versions/oreo/background)
+
+### Ускоренная приёмка через adb (debug-сборка)
+
+На разблокированном телефоне выдайте обычные разрешения через экран приложения. Убедитесь, что предыдущая сессия завершилась. Тестовый вход доступен через отдельную Activity, защищённую системным разрешением `DUMP`. В меню приложения его нет. Пример для B-5:
+
+```bash
+pkg=com.example.batterylogger
+adb shell am start -n "$pkg/.ui.QuickRunActivity" --es mechanism ALARM --el interval_ms 300000
+adb shell dumpsys alarm | grep -i batterylogger
+adb shell dumpsys jobscheduler | grep -i batterylogger
+```
+
+Повторите команду старта по одному разу для каждой конфигурации, дожидаясь конца предыдущей:
+
+| Код | `--es mechanism` | `--el interval_ms` |
+|---|---|---|
+| BASE | BASE | опустить |
+| A-1 | HANDLER | 60000 |
+| B-1 | ALARM | 60000 |
+| B-5 | ALARM | 300000 |
+| B-15 | ALARM | 900000 |
+| J-15 | JOB | опустить |
+
+Тестовые якоря назначены на 2 и 20 минут. Такой конец позволяет увидеть обычный 15-минутный тик B-15 до автостопа и оставляет время для запуска J. Фактическая доставка J зависит от системы. Для проверки обработчика J отдельно от частоты доставки можно вызвать `adb shell cmd jobscheduler run -f com.example.batterylogger 1` во время тестовой J-сессии.
+
+- До первого якоря в списке ожидающих будильников должны быть два якоря (requestCode 2 и 3) и, только для B, отдельный тик (1). Для J в списке зарегистрированных задач ожидается ID 1.
+- В конце проверьте последовательность строк в CSV: `start`, периодические строки выбранного механизма, оба якоря, последней строкой — `anchor_end`. Для BASE ожидаются ровно три строки данных. В событиях ожидается `AUTO_STOP`, в паспорте — `anchor_override=true`. После завершения сравните **активные** записи dumpsys: история доставок и статистика сохраняются.
+- В отдельном прогоне нажмите «Стоп» до конца. Последняя строка должна иметь `scheduled_via=stop`, а последнее событие — `SESSION_STOP`.
+- Для проверки гибели процесса запустите ускоренный BASE, уйдите на домашний экран и дождитесь первого якоря. Выполните `adb shell pidof com.example.batterylogger`, затем `adb shell run-as com.example.batterylogger kill -9 <PID>`, подставив полученное число. До конца прогона оставьте приложение закрытым. В `anchor_end` проверьте новый PID, `fgs_alive=false` и последующий `AUTO_STOP`. Команда `am force-stop` снимает будильники и для этой проверки непригодна.
+
+Для отдельного прогона B в принудительном Doze погасите экран, выполните первые две команды и дождитесь тика и обоих якорей. После проверки обязательно верните состояние устройства последними двумя командами. [Инструкция Android](https://developer.android.com/training/monitoring-device-state/doze-standby#testing_doze)
+
+```bash
+adb shell dumpsys battery unplug
+adb shell dumpsys deviceidle force-idle
+# После проверки
+adb shell dumpsys deviceidle unforce
+adb shell dumpsys battery reset
+```
 
 ### Как забрать файлы
 
@@ -114,9 +160,9 @@ adb shell run-as com.example.batterylogger ...
 ```
 Android/data/com.example.batterylogger/files/
 ├── process_exits.csv            # причины гибели процесса (ApplicationExitInfo), общий для всех сессий
-└── sessions/<yyyyMMdd_HHmmss_mech>/
+└── sessions/<yyyyMMdd_HHmmss_SSS_mech>/
     ├── passport.csv             # паспорт устройства и сессии: key,value
-    ├── samples.csv              # одна строка на тик
+    ├── samples.csv              # старт, тики и контрольные строки
     └── events.csv               # старт / стоп / смена способа планирования
 ```
 
@@ -129,7 +175,7 @@ Android/data/com.example.batterylogger/files/
 - Foreground service типа `connectedDevice`, обязательное для этого типа разрешение —
   `CHANGE_WIFI_STATE` (сам Wi-Fi логгер не трогает).
 - Разрешения `WAKE_LOCK` **нет**: приложение физически не может удерживать телефон
-  в бодрствующем состоянии. В режиме B wake lock держит система, и только на время
+  в бодрствующем состоянии. При обработке будильников wake lock держит система, и только на время
   обработки будильника.
 - Нет запросов на отключение оптимизации батареи и обходов OEM-ограничений.
 - `START_NOT_STICKY`: если система убьёт процесс, это не маскируется автоматическим
@@ -143,12 +189,23 @@ Android/data/com.example.batterylogger/files/
 
 | Что ищем | Как считать |
 |---|---|
-| Пропуски | разрывы в `slot_index` |
+| Пропуски | разрывы в `slot_index` среди строк A/B с неотрицательным слотом |
 | Опоздание | `lateness_ms = actual_elapsed − planned_elapsed` |
 | Время глубокого сна между строками | `Δactual_elapsed − Δactual_uptime` |
 | Перезапуск процесса | смена `pid` / `proc_start_elapsed_ms`; причина — в `process_exits.csv` по времени |
-| Режим B после гибели процесса | строки с `fgs_alive=false` (будильник разбудил новый процесс без FGS) |
+| Будильник или J после гибели процесса | строки с `fgs_alive=false` (будильник разбудил новый процесс без FGS) |
 | Средний ток | по `Δbm_charge_counter_uAh / Δt`, а не по `bm_current_now_uA` (он меряется в момент пробуждения и смещён вверх) |
+
+| `scheduled_via` | `slot_index` | Плановое время |
+|---|---|---|
+| `start` | 0 | t0, во всех режимах |
+| `handler` | ≥ 1 | Слот сетки A |
+| `exact_allow_idle`, `inexact_allow_idle` | ≥ 1 | Слот сетки B, точная или резервная неточная доставка |
+| `job` | −1 | −1, опоздание `NA`. Используйте интервалы между строками J |
+| `anchor_1h`, `anchor_end` | −1 | t0 плюс смещение. Опоздание показывает задержку доставки |
+| `stop` | −1 | −1, опоздание `NA` |
+
+В `passport.csv` поля `anchor1_offset_ms` и `end_offset_ms` задают плановые смещения. Второе также задаёт длительность сессии. `anchor_override` отличает ускоренный прогон от обычного. Для BASE `interval_ms=0`, для J — 900000.
 
 Специальные значения в данных:
 
@@ -181,7 +238,7 @@ foreground service, точных будильников и значения-за
 
 ### CI
 
-- **Build** (`.github/workflows/build.yml`) — при каждом push и pull request в `main`:
+- **Build** (`.github/workflows/build.yml`) — при каждом push и pull request в `master`:
   сборка, тесты, проверка разрешений.
 - **Release** (`.github/workflows/release.yml`) — при push тега `v*`: сборка с нуля,
   проверка разрешений, аттестация и публикация в Releases.
@@ -189,6 +246,6 @@ foreground service, точных будильников и значения-за
 Выпустить релиз:
 
 ```bash
-git tag v1.0
-git push origin v1.0
+git tag v1.1
+git push origin v1.1
 ```

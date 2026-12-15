@@ -82,6 +82,9 @@ object DevicePassport {
         out += "standby_bucket" to ctx.getSystemService(UsageStatsManager::class.java).appStandbyBucket.toString()
 
         out += BatteryProbe.passportFields(ctx)
+        out += "anchor1_offset_ms" to s.anchor1OffsetMs.toString()
+        out += "end_offset_ms" to s.endOffsetMs.toString()
+        out += "anchor_override" to s.anchorOverride.toString()
         return out
     }
 }
